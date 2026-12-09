@@ -17,9 +17,9 @@
 import { createHash } from "node:crypto";
 import type { SlipConfig } from "./config.ts";
 import type { ManyChat } from "./manychat.ts";
-import { silentNotifier, soldCard, stuckCard, type Notifier } from "./notify.ts";
+import { checkCard, silentNotifier, soldCard, stuckCard, type Notifier } from "./notify.ts";
 import type { Order, OrderStore } from "./orders-store.ts";
-import type { RejectReason, Slip2Go, Verdict } from "./slip2go.ts";
+import { accountProblemText, type RejectReason, type Slip2Go, type Verdict } from "./slip2go.ts";
 
 export const MAX_ATTEMPTS = 5;
 export const TAG_PAID = "bot_paid";
@@ -101,6 +101,12 @@ export function createProcessor(d: ProcessorDeps) {
       : stuckCard({ ...base, retrying: extra.retrying ?? false, error: extra.error ?? "" }));
   }
 
+  // Every slip handed to the admin posts a card, so the team sees it at once (owner 2026-12-10).
+  async function adminCard(order: Order, why: string, account: boolean): Promise<void> {
+    const who = await d.manychat.contactInfo(order.subscriberId);
+    await notifier.post(checkCard({ id: order.id, name: who.name, chatUrl: who.chatUrl, why, account }));
+  }
+
   async function notice(order: Order, kind: "rejected" | "admin", text: string): Promise<void> {
     const tag = kind === "rejected" ? TAG_REJECTED : TAG_ADMIN;
     const steps = [
@@ -154,7 +160,8 @@ export function createProcessor(d: ProcessorDeps) {
     if (v.kind === "pass") {
       if (!v.slip.transRef) {
         await d.orders.setResult(order.id, { status: "admin", slipCode: v.code, reason: "pass without transRef" });
-        return notice(order, "admin", reasonText("admin", d.slip.price));
+        await notice(order, "admin", reasonText("admin", d.slip.price));
+        return adminCard(order, "Slip2Go บอกว่าสลิปถูกต้อง แต่ไม่มีเลขอ้างอิงรายการ", false);
       }
       if (!(await d.orders.claimTransRef(order.id, v.slip.transRef))) {
         await d.orders.setResult(order.id, { status: "rejected", slipCode: v.code, reason: "duplicate (our table)" });
@@ -175,7 +182,8 @@ export function createProcessor(d: ProcessorDeps) {
       if (attempts >= MAX_ATTEMPTS) {
         await d.orders.setResult(order.id, { status: "admin", slipCode: v.code, reason: `gave up after ${attempts}: ${v.detail}`, attempts });
         log({ msg: "alert", what: "slip check kept failing", order: order.id, env: d.env, code: v.code });
-        return notice(order, "admin", reasonText("admin", d.slip.price));
+        await notice(order, "admin", reasonText("admin", d.slip.price));
+        return adminCard(order, `ตรวจกับ Slip2Go ไม่สำเร็จ ${attempts} ครั้ง (${v.detail})`, false);
       }
       await d.orders.setResult(order.id, {
         status: "retry", slipCode: v.code, reason: v.detail, attempts,
@@ -186,7 +194,9 @@ export function createProcessor(d: ProcessorDeps) {
     await d.orders.setResult(order.id, { status: "admin", slipCode: v.code, reason: v.detail });
     // 401xxx: token, credit, package, key or IP. Every following slip fails the same way until the team acts.
     if (v.alert) log({ msg: "alert", what: "Slip2Go refused our account", order: order.id, env: d.env, code: v.code });
-    return notice(order, "admin", reasonText("admin", d.slip.price));
+    await notice(order, "admin", reasonText("admin", d.slip.price));
+    const account = /^401\d{3}$/.test(v.code);
+    return adminCard(order, account ? accountProblemText(v.code) : v.alert ? `Slip2Go ตอบผิดปกติ (${v.detail})` : `Slip2Go ตอบรหัสที่บอทไม่รู้จัก ${v.code}`, account);
   }
 
   async function check(order: Order): Promise<void> {
@@ -237,13 +247,22 @@ export function createProcessor(d: ProcessorDeps) {
     },
 
     // An admin confirmed the money by hand (for example a slip Slip2Go could not find). Records who and why, then delivers.
-    async markPaid(orderId: number, by: string, reason: string, dryRun: boolean): Promise<AdminResult> {
+    // send=false: the admin already sent the E-Book by hand, so only record it (paid and delivered), nothing goes out.
+    async markPaid(orderId: number, by: string, reason: string, dryRun: boolean, opts: { send?: boolean } = {}): Promise<AdminResult> {
+      const send = opts.send ?? true;
       const order = await d.orders.get(orderId);
       if (!order) return { ok: false, detail: `no order ${orderId}` };
       if (order.status === "paid") return { ok: false, detail: "already paid; use resend if the customer has nothing" };
-      if (dryRun) return { ok: true, detail: `would mark order ${orderId} (${order.status}) paid and deliver` };
-      await d.orders.setResult(orderId, { status: "paid", slipCode: order.slipCode, reason: `marked paid: ${reason}` });
-      await d.orders.log({ orderId, action: "mark_paid", by, reason });
+      if (dryRun) return { ok: true, detail: send
+        ? `would mark order ${orderId} (${order.status}) paid and deliver`
+        : `would mark order ${orderId} (${order.status}) paid and delivered by hand, sending nothing` };
+      await d.orders.setResult(orderId, { status: "paid", slipCode: order.slipCode, reason: `marked paid: ${reason}`, amount: order.amount ?? d.slip.price });
+      await d.orders.log({ orderId, action: "mark_paid", by, reason, ...(send ? {} : { detail: { send: false } }) });
+      if (!send) {
+        if (!(await d.orders.markDelivered(orderId))) return { ok: false, detail: "marked paid, but could not close it as delivered" };
+        await d.orders.log({ orderId, action: "mark_delivered", by, reason });
+        return { ok: true, detail: "marked paid and delivered by hand (nothing sent)" };
+      }
       return deliver(orderId, by, { auto: false, sale: true });
     },
 

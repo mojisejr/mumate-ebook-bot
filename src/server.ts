@@ -1,3 +1,4 @@
+import { createAccountWatch } from "./account-watch.ts";
 import { createApp } from "./app.ts";
 import { createPgFunnelStore } from "./funnel.ts";
 import { loadConfig } from "./config.ts";
@@ -5,16 +6,20 @@ import { createManyChat } from "./manychat.ts";
 import { createNotifier } from "./notify.ts";
 import { createProcessor } from "./orders.ts";
 import { createPgOrderStore } from "./orders-store.ts";
-import { createSlip2Go } from "./slip2go.ts";
+import { createSlip2Go, createSlip2GoAccount } from "./slip2go.ts";
 import { createPgStore, openDatabase } from "./store.ts";
 
 const config = loadConfig();
 const sql = openDatabase(config.databaseUrl);
 const store = createPgStore(sql);
 const manychat = createManyChat({ apiKey: config.manychatApiKey, apiBase: config.manychatApiBase });
+const notifier = createNotifier({ webhook: config.discordWebhook });
 const processor = config.slip
-  ? createProcessor({ env: config.env, slip: config.slip, slip2go: createSlip2Go(config.slip), manychat, orders: createPgOrderStore(sql),
-      notifier: createNotifier({ webhook: config.discordWebhook }) })
+  ? createProcessor({ env: config.env, slip: config.slip, slip2go: createSlip2Go(config.slip), manychat, orders: createPgOrderStore(sql), notifier })
+  : null;
+// Production only: staging shares the same Slip2Go shop, and one warning room is enough.
+const accountWatch = config.slip && config.env === "production"
+  ? createAccountWatch({ account: createSlip2GoAccount(config.slip), notifier })
   : null;
 const handler = createApp({ config, store, manychat, processor, funnel: createPgFunnelStore(sql) });
 
@@ -34,6 +39,7 @@ const retryTimer = processor
         if (n) console.log(JSON.stringify({ msg: "retried", count: n, env: config.env }));
         const m = await processor.retryDeliveries();
         if (m) console.log(JSON.stringify({ msg: "delivery_retried", count: m, env: config.env }));
+        await accountWatch?.tick();
       } catch (error) {
         console.log(JSON.stringify({ msg: "retry_error", env: config.env, error: error instanceof Error ? error.message : String(error) }));
       } finally {

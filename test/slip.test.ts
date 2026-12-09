@@ -5,8 +5,9 @@ import { loadConfig, type SlipConfig } from "../src/config.ts";
 import type { ManyChat, Sent } from "../src/manychat.ts";
 import { createProcessor, MAX_ATTEMPTS, reasonText, repeatText } from "../src/orders.ts";
 import { createMemoryOrderStore } from "../src/orders-store.ts";
-import { COLOR_SOLD, COLOR_STUCK, createNotifier, type Card, type Notifier } from "../src/notify.ts";
-import { classify, createSlip2Go, type Slip2Go, type Verdict } from "../src/slip2go.ts";
+import { COLOR_CHECK, COLOR_SOLD, COLOR_STUCK, createNotifier, type Card, type Notifier } from "../src/notify.ts";
+import { classify, createSlip2Go, createSlip2GoAccount, type AccountInfo, type Slip2Go, type Verdict } from "../src/slip2go.ts";
+import { accountProblem, createAccountWatch, CHECK_EVERY_MS, REPEAT_MS } from "../src/account-watch.ts";
 import { createMemoryStore } from "../src/store.ts";
 
 const SECRET = "s".repeat(40);
@@ -266,6 +267,23 @@ describe("delivery failures and admin commands", () => {
     expect(h.deliveries()).toBe(1);
   });
 
+  test("mark-paid --no-send records a hand delivery: paid and delivered, nothing sent, no card, the price as amount", async () => {
+    const h = harness({ slip2go: answers("401004") });
+    await h.send({ subscriber_id: TESTER, image_url: IMG });
+    const id = h.orders.orders[0]!.id;
+    const cardsBefore = h.cards.length;
+    const callsBefore = h.mc.calls.length;
+    expect(await h.processor.markPaid(id, "owner", "sent by hand", true, { send: false })).toMatchObject({ ok: true, detail: expect.stringContaining("sending nothing") });
+    expect(h.orders.orders[0]!.status).toBe("admin");
+    expect(await h.processor.markPaid(id, "owner", "sent by hand", false, { send: false }))
+      .toEqual({ ok: true, detail: "marked paid and delivered by hand (nothing sent)" });
+    expect(h.orders.orders[0]).toMatchObject({ status: "paid", amount: SLIP.price });
+    expect(h.orders.orders[0]!.deliveredAt).not.toBeNull();
+    expect(h.mc.calls.length).toBe(callsBefore);
+    expect(h.cards.length).toBe(cardsBefore);
+    expect(h.orders.logs.filter((l) => l.orderId === id).map((l) => l.action)).toEqual(expect.arrayContaining(["mark_paid", "mark_delivered"]));
+  });
+
   test("resend refuses an order that is not paid", async () => {
     const h = harness({ slip2go: answers("200402") });
     await h.send({ subscriber_id: TESTER, image_url: IMG });
@@ -275,9 +293,93 @@ describe("delivery failures and admin commands", () => {
 
   test("cli arguments", () => {
     expect(parseArgs(["mark-paid", "12", "--by", "owner", "--reason", "seen", "--dry-run"]))
-      .toEqual({ cmd: "mark-paid", id: 12, hours: 24, by: "owner", reason: "seen", dryRun: true });
+      .toEqual({ cmd: "mark-paid", id: 12, hours: 24, by: "owner", reason: "seen", dryRun: true, noSend: false });
+    expect(parseArgs(["mark-paid", "12", "--by", "owner", "--reason", "seen", "--no-send"])).toMatchObject({ noSend: true, dryRun: false });
+    expect(() => parseArgs(["resend", "12", "--no-send"])).toThrow("mark-paid only");
     expect(() => parseArgs(["orders", "--hours", "0"])).toThrow();
     expect(() => parseArgs(["orders", "--bogus"])).toThrow();
+  });
+});
+
+describe("the team hears about slips sent to the admin", () => {
+  test("401004 (package expired) posts a red card naming the cause, with the order and the chat link", async () => {
+    const h = harness({ slip2go: answers("401004") });
+    await h.send({ subscriber_id: TESTER, image_url: IMG });
+    expect(h.notices()).toBe(1);
+    expect(h.cards).toHaveLength(1);
+    expect(h.cards[0]).toMatchObject({ color: COLOR_STUCK, url: "https://app.manychat.com/fb1/chat/1234567890" });
+    expect(h.cards[0]!.title).toContain("ตรวจสลิปอัตโนมัติหยุดทำงาน");
+    expect(h.cards[0]!.fields.find((f) => f.name === "สาเหตุ")?.value).toBe("แพ็กเกจ Slip2Go หมดอายุ");
+    expect(h.cards[0]!.footer).toContain("mark-paid 1");
+  });
+
+  test("an unknown code and a check that kept failing post an orange card; a rejected slip posts none", async () => {
+    const h = harness({ slip2go: answers("299999") });
+    await h.send({ subscriber_id: TESTER, image_url: IMG });
+    expect(h.cards.map((c) => c.color)).toEqual([COLOR_CHECK]);
+    expect(h.cards[0]!.fields.find((f) => f.name === "สาเหตุ")?.value).toContain("299999");
+    const r = harness({ slip2go: answers("200402") });
+    await r.send({ subscriber_id: TESTER, image_url: IMG });
+    expect(r.cards).toEqual([]);
+  });
+});
+
+describe("Slip2Go account watch", () => {
+  const NOW = new Date("2026-12-10T12:00:00Z");
+  const day = 86400_000;
+  const ok = (p: Partial<Extract<AccountInfo, { ok: true }>> = {}): AccountInfo =>
+    ({ ok: true, expiresAt: new Date(NOW.getTime() + 20 * day), slipsLeft: 300, autoRenew: false, ...p });
+
+  test("names the problem: expired, expiring within 3 days without auto-renew, few slips left, or a 401 answer", () => {
+    expect(accountProblem(ok(), NOW)).toBeNull();
+    expect(accountProblem(ok({ expiresAt: new Date(NOW.getTime() - 1) }), NOW)).toBe("แพ็กเกจ Slip2Go หมดอายุ");
+    expect(accountProblem(ok({ expiresAt: new Date(NOW.getTime() + 2 * day) }), NOW)).toContain("จะหมดอายุ");
+    expect(accountProblem(ok({ expiresAt: new Date(NOW.getTime() + 2 * day), autoRenew: true }), NOW)).toBeNull();
+    expect(accountProblem(ok({ slipsLeft: 12 }), NOW)).toContain("12 สลิป");
+    expect(accountProblem({ ok: false, code: "401004" }, NOW)).toBe("แพ็กเกจ Slip2Go หมดอายุ");
+    expect(accountProblem({ ok: false, code: "network" }, NOW)).toBeNull();
+    expect(accountProblem({ ok: false, code: "500500" }, NOW)).toBeNull();
+  });
+
+  test("reads at most every 6 h and posts the same problem at most once a day", async () => {
+    let t = NOW.getTime();
+    let reads = 0;
+    const cards: Card[] = [];
+    const w = createAccountWatch({
+      account: { async info() { reads++; return { ok: false, code: "401004" }; } },
+      notifier: { async post(c) { cards.push(c); } }, now: () => new Date(t), log: () => {},
+    });
+    await w.tick();
+    await w.tick();
+    expect(reads).toBe(1);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.title).toBe("🚨 Slip2Go: แพ็กเกจ Slip2Go หมดอายุ");
+    t += CHECK_EVERY_MS;
+    await w.tick();
+    expect(reads).toBe(2);
+    expect(cards).toHaveLength(1);
+    t += REPEAT_MS;
+    await w.tick();
+    expect(cards).toHaveLength(2);
+  });
+
+  test("the client reads the documented answer and turns errors into a code", async () => {
+    const calls: { url: string; init?: RequestInit }[] = [];
+    const a = createSlip2GoAccount({ apiUrl: "https://s2g.test", secretKey: "KEY" }, {
+      fetch: async (url, init) => {
+        calls.push({ url, init });
+        return new Response(JSON.stringify({ code: "200001", message: "Get Info Success", data: {
+          shopName: "x", package: "BASIC-1", packageExpiredDate: "2025-10-07T23:59:59.999Z", autoRenewalPackage: false, estimatedQuotaSlip: 300 } }));
+      },
+    });
+    expect(await a.info()).toEqual({ ok: true, expiresAt: new Date("2025-10-07T23:59:59.999Z"), slipsLeft: 300, autoRenew: false });
+    expect(calls[0]?.url).toBe("https://s2g.test/api/account/info");
+    expect((calls[0]?.init?.headers as Record<string, string>).Authorization).toBe("Bearer KEY");
+    const bad = createSlip2GoAccount({ apiUrl: "https://s2g.test", secretKey: "K" }, {
+      fetch: async () => new Response(JSON.stringify({ code: "401004", message: "Package Expired." }), { status: 401 }) });
+    expect(await bad.info()).toEqual({ ok: false, code: "401004" });
+    const down = createSlip2GoAccount({ apiUrl: "https://s2g.test", secretKey: "K" }, { fetch: async () => { throw new Error("x"); } });
+    expect(await down.info()).toEqual({ ok: false, code: "network" });
   });
 });
 
