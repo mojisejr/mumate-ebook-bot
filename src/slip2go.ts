@@ -129,3 +129,60 @@ export function createSlip2Go(cfg: Slip2GoConfig, opts: { fetch?: Fetch; timeout
     },
   };
 }
+
+// What each 401xxx means (slip2go.com/guide/response, read 2026-12-10). All of them are our account, not the slip:
+// every following slip fails the same way until someone fixes the account (2026-11-21 to 12-09: package expired,
+// 4 buyers sent to the admin and nobody knew why).
+const ACCOUNT_PROBLEMS: Record<string, string> = {
+  "401001": "secret key ของ Slip2Go ไม่ตรง",
+  "401002": "Slip2Go หาร้านไม่เจอ",
+  "401003": "Slip2Go หาบัญชีไม่เจอ",
+  "401004": "แพ็กเกจ Slip2Go หมดอายุ",
+  "401005": "โทเคน Slip2Go ไม่พอ",
+  "401006": "เครดิต Slip2Go ไม่พอ",
+  "401007": "IP ของเซิร์ฟเวอร์ไม่อยู่ใน whitelist ของ Slip2Go",
+};
+
+export function accountProblemText(code: string): string {
+  return ACCOUNT_PROBLEMS[code] ?? `Slip2Go ปฏิเสธบัญชีเรา (${code})`;
+}
+
+// Account endpoint (slip2go.com/guide/rest-api/account-info, read 2026-12-10):
+//   GET {apiUrl}/api/account/info   Authorization: Bearer <secret key>   → code "200001" and data.packageExpiredDate,
+//   data.estimatedQuotaSlip, data.autoRenewalPackage among others.
+export type AccountInfo =
+  | { ok: true; expiresAt: Date | null; slipsLeft: number | null; autoRenew: boolean | null }
+  | { ok: false; code: string };
+
+export interface Slip2GoAccount {
+  info(): Promise<AccountInfo>;
+}
+
+export function createSlip2GoAccount(cfg: Pick<Slip2GoConfig, "apiUrl" | "secretKey">, opts: { fetch?: Fetch; timeoutMs?: number } = {}): Slip2GoAccount {
+  const doFetch = opts.fetch ?? fetch;
+  return {
+    async info() {
+      let res: Response;
+      try {
+        res = await doFetch(`${cfg.apiUrl}/api/account/info`, {
+          headers: { Authorization: `Bearer ${cfg.secretKey}`, Accept: "application/json" },
+          signal: AbortSignal.timeout(opts.timeoutMs ?? 15000),
+        });
+      } catch {
+        return { ok: false, code: "network" };
+      }
+      const j = (await res.json().catch(() => null)) as { code?: unknown; data?: Record<string, unknown> } | null;
+      const code = typeof j?.code === "string" ? j.code : String(j?.code ?? `http_${res.status}`);
+      if (code !== "200001") return { ok: false, code };
+      const d = j?.data ?? {};
+      const at = typeof d.packageExpiredDate === "string" ? new Date(d.packageExpiredDate) : null;
+      const left = typeof d.estimatedQuotaSlip === "number" ? d.estimatedQuotaSlip : null;
+      return {
+        ok: true,
+        expiresAt: at && !Number.isNaN(at.getTime()) ? at : null,
+        slipsLeft: left,
+        autoRenew: typeof d.autoRenewalPackage === "boolean" ? d.autoRenewalPackage : null,
+      };
+    },
+  };
+}

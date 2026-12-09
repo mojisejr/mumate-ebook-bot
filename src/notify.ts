@@ -7,6 +7,7 @@ import type { Fetch } from "./manychat.ts";
 
 export const COLOR_SOLD = 0x2e9e5b; // green
 export const COLOR_STUCK = 0xc0392b; // red
+export const COLOR_CHECK = 0xe67e22; // orange
 
 export type Card = { title: string; color: number; url?: string; fields: { name: string; value: string; inline?: boolean }[]; footer?: string };
 
@@ -76,5 +77,34 @@ export function stuckCard(o: { id: number; amount: number | null; name: string |
       { name: "สาเหตุจาก ManyChat", value: o.error.replace(/^\/\S+\s*/, "").slice(0, 200), inline: false },
     ],
     footer: `ปิดออเดอร์: bin/ebook.sh mark-delivered ${o.id} --by <ชื่อ> --reason "ส่งให้ในแชทแล้ว"`,
+  };
+}
+
+// A slip the bot could not decide went to the admin (owner 2026-12-10: four such slips in three weeks reached nobody).
+// account = the cause is our Slip2Go account, so every following slip will fail too until someone fixes it: red.
+export function checkCard(o: { id: number; name: string | null; chatUrl: string | null; why: string; account: boolean }): Card {
+  return {
+    title: o.account ? `🚨 ตรวจสลิปอัตโนมัติหยุดทำงาน · ${o.name ?? "ลูกค้า"}` : `🔍 สลิปรอแอดมินตรวจ · ${o.name ?? "ลูกค้า"}`,
+    color: o.account ? COLOR_STUCK : COLOR_CHECK,
+    url: o.chatUrl ?? undefined,
+    fields: [
+      { name: "ออเดอร์", value: `#${o.id}` },
+      { name: "สาเหตุ", value: o.why.slice(0, 200), inline: false },
+      { name: "ต้องทำ", value: "เช็คยอดเข้าบัญชีกสิกร ถ้าเงินเข้าแล้วให้บอทส่ง E-Book + โค้ด (คำสั่งด้านล่าง)", inline: false },
+      ...(o.account ? [{ name: "ต้องแก้ด่วน", value: "สลิปใบต่อไปจะติดแบบนี้ทุกใบจนกว่าจะแก้ที่บัญชี Slip2Go", inline: false }] : []),
+      ...(o.chatUrl ? [{ name: "เปิดแชท", value: `[เปิดแชทลูกค้าใน ManyChat](${o.chatUrl})`, inline: false }] : []),
+    ],
+    footer: `เงินเข้าแล้ว: bin/ebook.sh mark-paid ${o.id} --by <ชื่อ> --reason "เช็คยอดแล้ว" · ถ้าส่งของเองไปแล้ว เติม --no-send`,
+  };
+}
+
+export function accountCard(problem: string): Card {
+  return {
+    title: `🚨 Slip2Go: ${problem}`,
+    color: COLOR_STUCK,
+    fields: [
+      { name: "ผลกระทบ", value: "ถ้าไม่แก้ สลิปจะไม่ถูกตรวจอัตโนมัติ ลูกค้าจะรอแอดมินทุกคน", inline: false },
+      { name: "ต้องทำ", value: "เข้า app.slip2go.com ต่ออายุหรือเติมแพ็กเกจของร้าน mumate", inline: false },
+    ],
   };
 }
